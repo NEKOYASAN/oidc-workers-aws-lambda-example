@@ -1,0 +1,185 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Cloudflare Workers Federated Credentials (OIDC) -> AWS IAM Role -> AWS Lambda (AWS_IAM Function URL & Invoke API) demo stack.
+
+Parameters:
+  CloudflareAccountId:
+    Type: String
+    AllowedPattern: "^[0-9a-f]{32}$"
+    Description: 32-character Cloudflare Account ID (hex lowercase)
+  CloudflareWorkerId:
+    Type: String
+    MinLength: 1
+    Description: Permanent Cloudflare Worker ID (assigned on first deploy)
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: >
+      Set to "false" if the OIDC provider
+      (https://oidc.cloudflare.com/accounts/<CloudflareAccountId>/federated)
+      already exists in this AWS account.
+  FunctionName:
+    Type: String
+    Default: cf-oidc-demo-lambda
+    Description: Name of the demo Lambda function
+
+Conditions:
+  ShouldCreateOidcProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  CloudflareOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: ShouldCreateOidcProvider
+    Properties:
+      Url: !Sub "https://oidc.cloudflare.com/accounts/${CloudflareAccountId}/federated"
+      ClientIdList:
+        - sts.amazonaws.com
+
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+
+  DemoLambdaFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Ref FunctionName
+      Runtime: nodejs22.x
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 10
+      MemorySize: 128
+      Code:
+        ZipFile: |
+          exports.handler = async (event, context) => {
+            const now = new Date().toISOString();
+
+            // Lambda Function URL 経由の場合
+            if (event?.requestContext?.http) {
+              let parsedBody = null;
+              if (event.body) {
+                try {
+                  parsedBody = JSON.parse(
+                    event.isBase64Encoded
+                      ? Buffer.from(event.body, "base64").toString("utf8")
+                      : event.body
+                  );
+                } catch {
+                  parsedBody = event.body;
+                }
+              }
+
+              return {
+                statusCode: 200,
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(
+                  {
+                    ok: true,
+                    invokedVia: "function-url",
+                    timestamp: now,
+                    functionName: context.functionName,
+                    awsRequestId: context.awsRequestId,
+                    iamAuthorizer: event.requestContext.authorizer?.iam ?? null,
+                    http: {
+                      method: event.requestContext.http.method,
+                      path: event.requestContext.http.path,
+                    },
+                    receivedBody: parsedBody,
+                  },
+                  null,
+                  2
+                ),
+              };
+            }
+
+            // Lambda Invoke API (lambda:InvokeFunction) 経由の場合
+            return {
+              ok: true,
+              invokedVia: "invoke-api",
+              timestamp: now,
+              functionName: context.functionName,
+              awsRequestId: context.awsRequestId,
+              receivedEvent: event,
+            };
+          };
+
+  DemoLambdaFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: AWS_IAM
+      TargetFunctionArn: !GetAtt DemoLambdaFunction.Arn
+
+  WorkerAssumeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${FunctionName}-worker-role"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument: !Sub
+        - |
+          {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Principal": {
+                  "Federated": "${OidcProviderArn}"
+                },
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                  "StringEquals": {
+                    "oidc.cloudflare.com/accounts/${CloudflareAccountId}/federated:aud": "sts.amazonaws.com",
+                    "oidc.cloudflare.com/accounts/${CloudflareAccountId}/federated:sub": "worker:${CloudflareWorkerId}"
+                  },
+                  "Bool": {
+                    "sts:RoleAuthorizedByIdp": "true"
+                  }
+                }
+              }
+            ]
+          }
+        - OidcProviderArn: !If
+            - ShouldCreateOidcProvider
+            - !Ref CloudflareOidcProvider
+            - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.cloudflare.com/accounts/${CloudflareAccountId}/federated"
+      Policies:
+        - PolicyName: InvokeDemoLambda
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AllowInvokeDemoLambda
+                Effect: Allow
+                Action:
+                  - lambda:InvokeFunctionUrl
+                  - lambda:InvokeFunction
+                Resource: !GetAtt DemoLambdaFunction.Arn
+
+Outputs:
+  WorkerRoleArn:
+    Description: IAM Role ARN to set as roleArn in cloudflare.config.ts
+    Value: !GetAtt WorkerAssumeRole.Arn
+  LambdaFunctionUrl:
+    Description: AWS_IAM-protected Lambda Function URL
+    Value: !GetAtt DemoLambdaFunctionUrl.FunctionUrl
+  LambdaFunctionName:
+    Description: Lambda function name (for Invoke API)
+    Value: !Ref DemoLambdaFunction
+  AwsRegion:
+    Description: AWS Region where the stack is deployed
+    Value: !Ref AWS::Region
+  OidcProviderArn:
+    Description: Cloudflare federated OIDC provider ARN
+    Value: !If
+      - ShouldCreateOidcProvider
+      - !Ref CloudflareOidcProvider
+      - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/oidc.cloudflare.com/accounts/${CloudflareAccountId}/federated"
